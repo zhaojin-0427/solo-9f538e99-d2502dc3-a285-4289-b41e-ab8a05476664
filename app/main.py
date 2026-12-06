@@ -45,11 +45,15 @@ app = FastAPI(
         "1. `POST /api/sessions` 填单建场并自动排产（无解则 `phase=unsolvable`、不发单，保留现场）。\n"
         "2. 对交检修前的单据循环 `POST /api/sessions/{id}/tickets/claim` 领一单（每次只领一单），"
         "再 `POST /api/tickets/{tid}/report` 回报 `success/failure`。\n"
-        "3. 只有 `success` 且通过当前车位校验才更新现场；`failure` 车位不变，可重新领同一单从原位续排；"
-        "带相同 `report_id` 或对已完成单重复回报均幂等，**重报不重记**。\n"
-        "4. 三闸（待封道实空 / 无未回报单 / 封后仍能交齐）通过后 `POST /api/sessions/{id}/handover` 交检修；"
+        "3. 只有 `success` 且通过当前车位校验才更新现场；`failure` 车位不变，可重新领同一单从原位续排；\n"
+        "   同一单的并发回报按会话串行闸裁决，**先入账并提交的有效回报为准**，相反的落败回报返回 "
+        "`409 TICKET_REPORT_CONFLICT` 且不改车位/单据/牵数/流水（也可在闸忙时返回 `REPORT_IN_PROGRESS` 提示稍后重发）。\n"
+        "4. `report_id` 全局唯一：同一号重发**本单原结果**返回 `duplicate=true`、原流水与**那次办理后**的车位快照；"
+        "同一号填到**别的单**返回 `409 REPORT_ID_CONFLICT`；对已完成单的无号重复回报仍幂等。\n"
+        "5. 三闸（待封道实空 / 无未回报单 / 封后仍能交齐）通过后 `POST /api/sessions/{id}/handover` 交检修；"
         "此后所有取放与回报返回 409。\n\n"
-        "SQLite 持久化现场与单据；根路径 `/` 提供可点击的中文演示页。"
+        "SQLite 持久化现场与单据（旧卷中的已办回报同样支持上述重发/冲突判定）；"
+        "根路径 `/` 提供可点击的中文演示页。"
     ),
     lifespan=lifespan,
 )

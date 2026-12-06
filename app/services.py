@@ -2,15 +2,33 @@
 
 所有车位变更只发生在 ``report_ticket`` 中“确认移成且校验通过”的同一个事务里；
 失败回报与重复回报都不会改动现场。
+
+回报并发与幂等口径（修复“同单成败相撞 / 回报号串号 / 移车后重发错位”）：
+
+* 每个会话一把进程内串行闸（``_session_gate``），领单 / 回报 / 重排 / 交检修
+  在同一闸内按“锁内重读最新状态 → 判定 → 单次提交”串行化；
+  同一张单两笔相反回报同时到达时，**先入账并提交的有效回报为准**，
+  后到的一笔要么随锁等待拿到结论（返回冲突 409，零写入），
+  要么在闸被长时间占用时收到 ``REPORT_IN_PROGRESS`` 提示稍后重发。
+* 落败的相反回报不新增 ``reports`` 行、不写审计事件、不改车位 / 单据状态 / 牵数。
+* ``report_id`` 全局唯一：同号同单重发原结果 → ``duplicate=true``，
+  返回**原流水**与该笔办理时落库的 ``yard_after`` 快照（不是当前车位）；
+  同号填到别单 → ``409 REPORT_ID_CONFLICT``。
+* 未移成后重新领单（attempts+1），单据回到 ``claimed``，仍可回报新结果。
+* 不新增 / 不改表结构，旧 SQLite 卷里的 ``reports`` 行（含 detail 中的
+  ``yard_after/yard_unchanged`` 快照）可直接被新代码重发。
 """
 from __future__ import annotations
 
 import json
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import domain
@@ -24,6 +42,39 @@ from .models import (
     YardStateRow,
 )
 from .schemas import ReportRequest, SessionCreate
+
+# 等另一笔入账的最长时间；超时则提示客户端稍后重发（题目允许“提示稍后重发”）
+GATE_WAIT_SECONDS = 30.0
+
+# 每个会话一把串行闸：保证同一演练会话的领单/回报/封道状态机在进程内不交错。
+_session_gates_guard = threading.Lock()
+_session_gates: dict[str, threading.Lock] = {}
+
+
+def _session_gate(session_id: str) -> threading.Lock:
+    with _session_gates_guard:
+        gate = _session_gates.get(session_id)
+        if gate is None:
+            gate = threading.Lock()
+            _session_gates[session_id] = gate
+        return gate
+
+
+@contextmanager
+def _session_serialized(session_id: str):
+    """阻塞进入会话串行闸；等待超时返回 409 让调用方稍后重试。"""
+    gate = _session_gate(session_id)
+    if not gate.acquire(timeout=GATE_WAIT_SECONDS):
+        raise ApiError(
+            "SESSION_BUSY",
+            "该会话有另一笔作业正在入账，请稍候再操作。",
+            409,
+            detail={"code": "SESSION_BUSY", "session_id": session_id, "retry_after_seconds": 2},
+        )
+    try:
+        yield gate
+    finally:
+        gate.release()
 
 DEMO_CONFIG: dict[str, Any] = {
     "title": "示例·七车三股道腾 T3 交检修",
@@ -381,6 +432,15 @@ def _active_tickets(db: Session, row: SessionRow, rev: PlanRevision) -> list[Tic
 
 
 def claim_next(db: Session, session_id: str) -> dict[str, Any]:
+    """领单入口：在会话串行闸内执行，避免领单与正在入账的回报交错。"""
+    row = get_session(db, session_id)
+    with _session_serialized(row.id):
+        # 丢弃闸前只读事务快照，锁内重新读到最新单据状态
+        db.rollback()
+        return _claim_next_impl(db, session_id)
+
+
+def _claim_next_impl(db: Session, session_id: str) -> dict[str, Any]:
     row = get_session(db, session_id)
     if row.phase == "sealed":
         raise ApiError("SESSION_SEALED", "该演练已交检修并封道，此后禁止取放（领单也已停止）。", 409)
@@ -486,130 +546,295 @@ def _report_view(rep: Report, t: Ticket, duplicate: bool, yard_after: Optional[d
         "applied": bool(rep.applied),
         "duplicate": duplicate,
         "note": rep.note,
+        "created_at": _iso(rep.created_at),
         "yard_after": yard_after,
         "ticket": ticket_view(t),
     }
 
 
+def _report_yard_after(rep: Optional[Report], cfg: Config, yard_row: Optional[YardStateRow]) -> Optional[dict[str, Any]]:
+    """取“该笔回报办理后”的车位快照。
+
+    新老版本的成功流水都在 ``detail_json.yard_after`` 存了办理后现场，
+    失败流水在 ``detail_json.yard_unchanged`` 存了办理时（未变）现场；
+    重发时必须返回这份历史快照，而不是查询时刻的当前车位
+    （否则“移车后重发”会把后续单据造成的新车位误当成那次办理后的车位）。
+    """
+    if rep is None:
+        return yard_view(yard_row, cfg) if yard_row is not None else None
+    try:
+        detail = json.loads(rep.detail_json or "{}")
+    except (ValueError, TypeError):
+        detail = {}
+    snap = detail.get("yard_after") or detail.get("yard_unchanged")
+    if isinstance(snap, dict) and snap:
+        return {
+            "lead": list(snap.get("lead", [])),
+            "tracks": {name: list(snap.get("tracks", {}).get(name, [])) for name in cfg.track_names},
+            "delivered": list(snap.get("delivered", [])),
+            # 封道标记是会话级状态，历史快照本身不含；展示时补当前标记（交检修后回报已被封道闸拦下）
+            "sealed": bool(yard_row.sealed) if yard_row is not None else False,
+        }
+    # 极端兜底：旧流水明细缺快照且该笔确实生效 -> 只能给当前车位
+    if rep.applied and yard_row is not None:
+        return yard_view(yard_row, cfg)
+    return None
+
+
+def _latest_report(db: Session, ticket_id: str) -> Optional[Report]:
+    return db.scalar(
+        select(Report)
+        .where(Report.ticket_id == ticket_id)
+        .order_by(Report.created_at.desc(), Report.id.desc())
+        .limit(1)
+    )
+
+
+def _applied_success_report(db: Session, ticket_id: str) -> Optional[Report]:
+    return db.scalar(
+        select(Report)
+        .where(Report.ticket_id == ticket_id, Report.applied.is_(True), Report.result == "success")
+        .order_by(Report.created_at.desc(), Report.id.desc())
+        .limit(1)
+    )
+
+
+def _report_conflict_error(
+    req_report_id: Optional[str],
+    prior: Report,
+    prior_ticket: Ticket,
+    t: Ticket,
+) -> ApiError:
+    """回报号已被别单占用 -> 串号冲突。"""
+    step = json.loads(prior_ticket.step_json)
+    return ApiError(
+        "REPORT_ID_CONFLICT",
+        f"回报号 {req_report_id!r} 已被第 {prior_ticket.seq + 1} 单"
+        f"（{step.get('car')}）的回报占用，不能填到第 {t.seq + 1} 单；请为本次回报使用新的回报号。",
+        409,
+        detail={
+            "code": "REPORT_ID_CONFLICT",
+            "report_id": req_report_id,
+            "occupied_by": {
+                "report_db_id": prior.id,
+                "report_id": prior.report_id,
+                "ticket_id": prior.ticket_id,
+                "seq": prior_ticket.seq,
+                "car": step.get("car"),
+                "result": prior.result,
+                "applied": bool(prior.applied),
+                "created_at": _iso(prior.created_at),
+            },
+            "requested_ticket_id": t.id,
+            "requested_seq": t.seq,
+        },
+    )
+
+
+def _race_loser_error(
+    t: Ticket,
+    row: SessionRow,
+    cfg: Config,
+    winner: Optional[Report],
+    collided: bool,
+) -> ApiError:
+    """同单一笔回报已先入账形成结论，后到的相反回报被退回（零写入）。"""
+    detail: dict[str, Any] = {
+        "code": "TICKET_REPORT_CONFLICT",
+        "ticket_id": t.id,
+        "ticket_status": t.status,
+        "collided_in_flight": bool(collided),
+        "reason": "first_committed_valid_report_wins",
+        "current_yard": yard_view(row.yard, cfg) if row.yard is not None else None,
+    }
+    if winner is not None:
+        detail["winning_report"] = {
+            "id": winner.id,
+            "report_id": winner.report_id,
+            "result": winner.result,
+            "applied": bool(winner.applied),
+            "created_at": _iso(winner.created_at),
+        }
+    return ApiError(
+        "TICKET_REPORT_CONFLICT",
+        "本单已有一笔回报先入账并形成结论；按「每次领单以先入账的有效回报为准」，"
+        "本次回报退回：车位、单据状态、牵数均未改动，也未增写回报流水。"
+        "若先入账的是移未成，请重新领单后再回报新的结果。",
+        409,
+        detail=detail,
+    )
+
+
 def report_ticket(db: Session, ticket_id: str, req: ReportRequest) -> dict[str, Any]:
+    # 锁前只做存在性 / 终态快检；所有判定与写入都在会话串行闸内、锁内重读后进行。
     t = db.get(Ticket, ticket_id)
     if t is None:
         raise ApiError("TICKET_NOT_FOUND", f"单据 {ticket_id} 不存在。", 404)
-    row = t.session
-    if row.phase == "sealed":
+    session_id = t.session_id
+    pre_row = db.get(SessionRow, session_id)
+    if pre_row is not None and pre_row.phase == "sealed":
         raise ApiError("SESSION_SEALED", "已交检修封道，此后禁止取放与回报。", 409)
 
-    cfg = parse_config(row.config_json)
-
-    # 幂等 1：客户端幂等号已存在 -> 原样返回首次处理结果，不重记
-    if req.report_id:
-        prior = db.scalar(select(Report).where(Report.report_id == req.report_id).limit(1))
-        if prior is not None:
-            prior_ticket = db.get(Ticket, prior.ticket_id)
-            yard_after = None
-            if prior.applied and row.yard is not None:
-                yard_after = yard_view(row.yard, cfg)
-            return _report_view(prior, prior_ticket, True, yard_after)
-
-    # 幂等 2：单据已确认移成 -> 任何重复回报都不再应用、不再计数
-    if t.status == "succeeded":
-        last = db.scalar(
-            select(Report).where(Report.ticket_id == t.id).order_by(Report.created_at.desc()).limit(1)
-        )
-        yard_after = yard_view(row.yard, cfg) if row.yard else None
-        if last is not None:
-            return _report_view(last, t, True, yard_after)
-        synth = Report(id="duplicate", ticket_id=t.id, result="success", applied=True)
-        return _report_view(synth, t, True, yard_after)
-
-    if t.status != "claimed":
+    gate = _session_gate(session_id)
+    # 非阻塞试入：拿不到说明正有一笔同会话操作（通常是同单的另一笔回报）在入账。
+    collided = not gate.acquire(blocking=False)
+    if collided and not gate.acquire(timeout=GATE_WAIT_SECONDS):
+        # 题目允许的第二种碰撞处理：提示稍后重发（本请求不做任何写入）
         raise ApiError(
-            "TICKET_NOT_CLAIMED",
-            f"单据当前状态为 {t.status}，须先调用领单（或对移未成单据重新领单）再回报。",
+            "REPORT_IN_PROGRESS",
+            "同一张单另有一笔回报正在入账，请稍候片刻后重发。",
             409,
+            detail={"code": "REPORT_IN_PROGRESS", "ticket_id": ticket_id, "retry_after_seconds": 2},
         )
 
-    yard_row = row.yard
-    state = state_from_row(yard_row, cfg)
-    step = json.loads(t.step_json)
+    try:
+        # 丢弃锁前只读事务的快照，确保读到先入账请求已提交的结论
+        db.rollback()
+        t = db.get(Ticket, ticket_id)
+        if t is None:
+            raise ApiError("TICKET_NOT_FOUND", f"单据 {ticket_id} 不存在。", 404)
+        row = db.get(SessionRow, t.session_id)
+        if row.phase == "sealed":
+            raise ApiError("SESSION_SEALED", "已交检修封道，此后禁止取放与回报。", 409)
+        cfg = parse_config(row.config_json)
 
-    rep = Report(
-        ticket_id=t.id,
-        report_id=req.report_id,
-        result=req.result,
-        note=req.note,
-        applied=False,
-        detail_json="{}",
-    )
-    db.add(rep)
-    db.flush()
+        # 规则 1：回报号全局唯一。同号同单 = 原结果重发（重复，回原流水+当时车位）；
+        #         同号别单 = 串号，明确冲突，不做任何改动。
+        if req.report_id:
+            prior = db.scalar(select(Report).where(Report.report_id == req.report_id).limit(1))
+            if prior is not None:
+                prior_ticket = db.get(Ticket, prior.ticket_id)
+                if prior.ticket_id == t.id:
+                    yard_after = _report_yard_after(prior, cfg, row.yard)
+                    return _report_view(prior, t, True, yard_after)
+                raise _report_conflict_error(req.report_id, prior, prior_ticket, t)
 
-    if req.result == "failure":
-        # 未移成：车位原样保留，单据回到 failed，可从原位重新领单续排
-        t.status = "failed"
-        rep.applied = False
+        # 规则 2：单据已确认移成（终局）-> 任何无新回报号的重复回报都不再入账，
+        #         返回那次确认流水与其办理后车位快照。
+        if t.status == "succeeded":
+            win = _applied_success_report(db, t.id) or _latest_report(db, t.id)
+            if collided and win is not None and win.result != req.result:
+                # 相撞的另一笔给出相反结果：先入账的成功为准，本笔零写入退回
+                raise _race_loser_error(t, row, cfg, win, collided)
+            yard_after = _report_yard_after(win, cfg, row.yard) if win is not None else yard_view(row.yard, cfg)
+            if win is not None:
+                return _report_view(win, t, True, yard_after)
+            synth = Report(id="duplicate", ticket_id=t.id, result="success", applied=True)
+            return _report_view(synth, t, True, yard_after)
+
+        # 规则 3：单据不在 claimed（failed/pending/…）。
+        if t.status != "claimed":
+            if collided:
+                # 等锁期间同单另一笔已先入账并把单据带到 failed/succeeded：
+                # 本笔若是相反结果（或任何竞争回报），一律退回且不增写流水。
+                winner = _latest_report(db, t.id)
+                raise _race_loser_error(t, row, cfg, winner, collided)
+            raise ApiError(
+                "TICKET_NOT_CLAIMED",
+                f"单据当前状态为 {t.status}，须先调用领单（或对移未成单据重新领单）再回报。",
+                409,
+            )
+
+        # 规则 4：本笔是本次领单下第一个进入临界区的有效回报 -> 由它定论。
+        yard_row = row.yard
+        state = state_from_row(yard_row, cfg)
+        step = json.loads(t.step_json)
+
+        rep = Report(
+            ticket_id=t.id,
+            report_id=req.report_id,
+            result=req.result,
+            note=req.note,
+            applied=False,
+            detail_json="{}",
+        )
+        db.add(rep)
+        try:
+            db.flush()
+        except IntegrityError:
+            # 库级兜底：跨进程并发下同 report_id 撞唯一索引。回滚后按既有流水裁决。
+            db.rollback()
+            if not req.report_id:
+                raise
+            prior = db.scalar(select(Report).where(Report.report_id == req.report_id).limit(1))
+            if prior is None:
+                raise
+            t2 = db.get(Ticket, ticket_id)
+            row2 = db.get(SessionRow, t2.session_id)
+            cfg2 = parse_config(row2.config_json)
+            prior_ticket = db.get(Ticket, prior.ticket_id)
+            if prior.ticket_id == t2.id:
+                return _report_view(prior, t2, True, _report_yard_after(prior, cfg2, row2.yard))
+            raise _report_conflict_error(req.report_id, prior, prior_ticket, t2)
+
+        if req.result == "failure":
+            # 未移成：车位原样保留，单据回到 failed，可从原位重新领单续排（attempts+1）
+            t.status = "failed"
+            rep.applied = False
+            rep.detail_json = json.dumps(
+                {"yard_unchanged": domain.state_to_dict(state, cfg.track_names), "note": req.note},
+                ensure_ascii=False,
+            )
+            add_event(
+                db, row.id, "move_reported_failure",
+                {"ticket_id": t.id, "seq": t.seq, "car": step.get("car"), "note": req.note},
+            )
+            db.commit()
+            db.refresh(t)
+            db.refresh(rep)
+            return _report_view(rep, t, False, yard_view(yard_row, cfg))
+
+        # success：先用当前已确认车位校验这一步是否真的能移成
+        move = _pos_to_move(step)
+        try:
+            new_state = domain.apply_move(state, move, cfg.order, cfg.capacities)
+        except domain.MoveError as exc:
+            # 回报“移成”但现场对不上：不更新车位，单据置 failed 等待重领
+            t.status = "failed"
+            rep.applied = False
+            rep.detail_json = json.dumps({"validation_error": str(exc)}, ensure_ascii=False)
+            add_event(
+                db, row.id, "move_confirm_rejected",
+                {"ticket_id": t.id, "seq": t.seq, "error": str(exc)},
+            )
+            db.commit()
+            db.refresh(t)
+            db.refresh(rep)
+            raise ApiError(
+                "MOVE_NOT_CONFIRMED",
+                f"移成回报未通过现场确认，车位未更新：{exc}。请核对后从原位重新领单续排。",
+                409,
+                detail={"ticket": ticket_view(t), "current_yard": yard_view(yard_row, cfg)},
+            )
+
+        # 确认移成：同一事务内更新现场、单据、计数与流水（先入账的有效回报唯一生效点）
+        persist_state(yard_row, new_state, cfg)
+        t.status = "succeeded"
+        t.succeeded_at = _now_naive()
+        rep.applied = True
         rep.detail_json = json.dumps(
-            {"yard_unchanged": domain.state_to_dict(state, cfg.track_names), "note": req.note},
-            ensure_ascii=False,
+            {"yard_after": domain.state_to_dict(new_state, cfg.track_names)}, ensure_ascii=False
         )
+        if t.phase == "before":
+            row.confirmed_pulls_before += 1
+        row.confirmed_pulls_total += 1
         add_event(
-            db, row.id, "move_reported_failure",
-            {"ticket_id": t.id, "seq": t.seq, "car": step.get("car"), "note": req.note},
+            db, row.id, "move_confirmed",
+            {
+                "ticket_id": t.id,
+                "seq": t.seq,
+                "phase": t.phase,
+                "car": step.get("car"),
+                "instruction": step.get("instruction"),
+                "confirmed_pulls_before": row.confirmed_pulls_before,
+            },
         )
         db.commit()
         db.refresh(t)
         db.refresh(rep)
         return _report_view(rep, t, False, yard_view(yard_row, cfg))
-
-    # success：先用当前已确认车位校验这一步是否真的能移成
-    move = _pos_to_move(step)
-    try:
-        new_state = domain.apply_move(state, move, cfg.order, cfg.capacities)
-    except domain.MoveError as exc:
-        # 回报“移成”但现场对不上：不更新车位，单据置 failed 等待重领
-        t.status = "failed"
-        rep.applied = False
-        rep.detail_json = json.dumps({"validation_error": str(exc)}, ensure_ascii=False)
-        add_event(
-            db, row.id, "move_confirm_rejected",
-            {"ticket_id": t.id, "seq": t.seq, "error": str(exc)},
-        )
-        db.commit()
-        db.refresh(t)
-        db.refresh(rep)
-        raise ApiError(
-            "MOVE_NOT_CONFIRMED",
-            f"移成回报未通过现场确认，车位未更新：{exc}。请核对后从原位重新领单续排。",
-            409,
-            detail={"ticket": ticket_view(t), "current_yard": yard_view(yard_row, cfg)},
-        )
-
-    # 确认移成：同一事务内更新现场、单据、计数与流水
-    persist_state(yard_row, new_state, cfg)
-    t.status = "succeeded"
-    t.succeeded_at = _now_naive()
-    rep.applied = True
-    rep.detail_json = json.dumps(
-        {"yard_after": domain.state_to_dict(new_state, cfg.track_names)}, ensure_ascii=False
-    )
-    if t.phase == "before":
-        row.confirmed_pulls_before += 1
-    row.confirmed_pulls_total += 1
-    add_event(
-        db, row.id, "move_confirmed",
-        {
-            "ticket_id": t.id,
-            "seq": t.seq,
-            "phase": t.phase,
-            "car": step.get("car"),
-            "instruction": step.get("instruction"),
-            "confirmed_pulls_before": row.confirmed_pulls_before,
-        },
-    )
-    db.commit()
-    db.refresh(t)
-    db.refresh(rep)
-    return _report_view(rep, t, False, yard_view(yard_row, cfg))
+    finally:
+        gate.release()
 
 
 # ---------------------------------------------------------------------------
@@ -617,6 +842,14 @@ def report_ticket(db: Session, ticket_id: str, req: ReportRequest) -> dict[str, 
 # ---------------------------------------------------------------------------
 
 def handover(db: Session, session_id: str) -> dict[str, Any]:
+    """交检修入口：与回报/领单共用会话串行闸，三闸判定与封道提交不被穿插。"""
+    row = get_session(db, session_id)
+    with _session_serialized(row.id):
+        db.rollback()
+        return _handover_impl(db, session_id)
+
+
+def _handover_impl(db: Session, session_id: str) -> dict[str, Any]:
     row = get_session(db, session_id)
     if row.phase == "sealed":
         raise ApiError("HANDOVER_ALREADY_SEALED", "该道已交付检修并封道，不能重复交检修；此后禁止取放。", 409)
@@ -731,6 +964,14 @@ def handover(db: Session, session_id: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def replan(db: Session, session_id: str) -> dict[str, Any]:
+    """重排入口：在会话串行闸内按当前已确认车位重新排产。"""
+    row = get_session(db, session_id)
+    with _session_serialized(row.id):
+        db.rollback()
+        return _replan_impl(db, session_id)
+
+
+def _replan_impl(db: Session, session_id: str) -> dict[str, Any]:
     row = get_session(db, session_id)
     if row.phase == "sealed":
         raise ApiError("SESSION_SEALED", "已交检修封道，禁止再排产与取放。", 409)

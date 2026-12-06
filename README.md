@@ -27,8 +27,11 @@
 | 列出交检修前和全程各牵几次 | `pulls_before_maintenance` / `pulls_after_seal` / `pulls_total`，每个方案步骤计 1 次牵车 |
 | 每次只领一单 | `POST .../tickets/claim` 若已有 `claimed` 单返回 `409 TICKET_ALREADY_CLAIMED` |
 | 确认移成才更新车位 | `report success` 先用当前 SQLite 现场对该步做 `apply_move` 校验，通过才在同一事务内更新车位/计数；校验不过返回 `409 MOVE_NOT_CONFIRMED` 且不改车位 |
-| 未移成就从原位续排 | `report failure` 不触碰现场，单据置 `failed`；可再次 `claim` 同一单（`attempts+1`）按原指令续排 |
-| 重报不重记 | 客户端 `report_id` 唯一去重；对已 `succeeded` 单的任何重复回报返回 `duplicate=true`，车位与牵车计数只生效一次；回报流水可查 |
+| 未移成就从原位续排 | `report failure` 不触碰现场，单据置 `failed`；可再次 `claim` 同一单（`attempts+1`）按原指令续排；重领后可回报**新的结果**（旧失败号仍可按原流水重发） |
+| 同单成败相撞，先入账为准 | 每会话一把串行闸（领单/回报/重排/封道共用），锁内重读最新状态再判定提交；两笔相反回报并发时**先提交的有效回报唯一生效**，落败笔返回 `409 TICKET_REPORT_CONFLICT`，不改车位/单据/牵数、不增 `reports` 与审计流水；闸忙超时返回 `409 REPORT_IN_PROGRESS` 提示稍后重发（也可等结论后回包） |
+| 重报不重记、重发回原车位 | 客户端 `report_id` 全局唯一去重；**同号重发本单原结果**返回 `duplicate=true`、原流水行与该笔办理时落库的 `detail.yard_after/yard_unchanged` 快照（移车之后再重发也返回那次办理后的车位，而非当前车位）；对已 `succeeded` 单的无号重复回报同样 `duplicate=true`，车位与牵车计数只生效一次 |
+| 回报号串号必须冲突 | 已被占用的 `report_id` 填到**别的单**（含别的会话）返回 `409 REPORT_ID_CONFLICT`，`detail.occupied_by` 指明原单，不做任何改动；`reports.report_id` 唯一索引作为跨进程库级兜底，撞键后回滚并按原流水裁决 |
+| 旧 SQLite 卷可重发 | 本次修复**不改表结构**；旧卷 `reports` 行（含历史快照明细）可直接被新代码重发/判冲突。已用 git 基线旧代码生成的旧库 + 新代码服务实测通过 |
 | 待封道实空 + 没有未回报的单 + 封后仍能交齐，才可交检修 | `POST .../handover` 三道闸门逐项校验，任一不过返回 `409` 与 `gates` 明细；第三闸以**当前已确认现场**为起点用另外两股重算最短路 |
 | 交检修后禁止取放 | 会话进入 `sealed` 终态后，领单/回报/重排/重复封道一律 `409 SESSION_SEALED` / `HANDOVER_ALREADY_SEALED` |
 | 无解停发，保留已确认车位 | 建场即求解；无解时 `phase=unsolvable`、不生成任何单据，初始（或当前）车位原样保留，领单/封道返回 `SESSION_UNSOLVABLE` |
@@ -102,9 +105,10 @@
 │   │   ├── sessions.py    # 会话/方案/领单/封道/事件/示例种子
 │   │   └── tickets.py     # 单据回报（幂等）
 │   └── web/index.html     # 零依赖中文演示页（原生 JS）
-├── tests/                 # pytest：16 个用例（领域 + HTTP + SQLite）
+├── tests/                 # pytest：29 个用例（领域 + HTTP + SQLite + 并发回报/旧卷）
 ├── scripts/
 │   ├── verify_planner.py  # 求解器离线自检（示例 + 无解 + 100 随机场景）
+│   ├── verify_report_fix.py # 对运行中服务在线核验：成败相撞/串号/移车后重发（纯标准库+线程）
 │   └── walkthrough.py     # 对运行中的服务做完整在线演练（纯标准库）
 ├── requirements.txt / requirements-dev.txt
 ├── Dockerfile / docker-compose.yml / .dockerignore
@@ -142,10 +146,12 @@ DB_PATH=/tmp/yard.db python3 -m uvicorn app.main:app --port 8000
 
 ```bash
 python3 -m pip install -r requirements-dev.txt
-python3 -m pytest tests/ -q          # 16 passed
+python3 -m pytest tests/ -q          # 29 passed（含 tests/test_report_race_fix.py 13 个并发/幂等/旧卷用例）
 python3 scripts/verify_planner.py    # 求解器自检：ALL CHECKS PASSED
 # 服务启动后另开终端：
 python3 scripts/walkthrough.py http://127.0.0.1:8000
+# 回报修复三场景在线核验（成败相撞 / 串号 / 移车后重发，27 项检查）：
+DB_PATH=/tmp/yard-live/yard.db python3 scripts/verify_report_fix.py http://127.0.0.1:8000
 ```
 
 ---
@@ -165,8 +171,30 @@ python3 scripts/walkthrough.py http://127.0.0.1:8000
    零单据、车位保留。
 6. `GET /api/sessions/{id}/events` 看完整审计流水；直接查 SQLite 六张表核对落库。
 
+### 5.1 本次修复的四个 /docs 必演场景
+
+1. **成败相撞**：建场后领第 1 单，用两个终端/脚本对同一 `ticket_id` 同时发
+   `success`（带 `report_id:"race-ok"`）与 `failure`（带 `report_id:"race-no"`）。
+   修复后：一笔 200 入账，另一笔 `409 TICKET_REPORT_CONFLICT`（或极端调度下
+   `409 TICKET_NOT_CLAIMED`）；再查会话，车位/单据/牵数必然自洽
+   （成功则 `T2=["C01"]`、单据 `succeeded`、计数 1；失败则 T2 空、单据 `failed`、计数 0），
+   `reports` 表该单只有 1 行、结算审计事件只有 1 条。
+   可直接运行 `python3 scripts/verify_report_fix.py` 看 8 轮真实并发结果。
+2. **串号**：第 1 单用 `report_id:"DUP-1"` 报成功；领第 2 单后也用 `DUP-1` 回报
+   → `409 REPORT_ID_CONFLICT`，`detail.occupied_by` 指向第 1 单；第 2 单仍 `claimed`、
+   现场与流水不变。
+3. **移车后重发**：第 1 单成功时带 `report_id:"RESEND-1"`（返回 `yard_after.T2=["C01"]`）；
+   再确认第 2、3 单使现场变为 `T2=["C03","C01"]`；然后对第 1 单重发 `RESEND-1`
+   → `duplicate=true`、`id` 为原流水行、`yard_after` 仍是 `T2=["C01"]` 的那次快照，
+   计数不增、流水不增。
+4. **未成重领 + 旧卷重发**：首单报失败（带 `report_id:"F-1"`）→ 重领（`attempts=2`）
+   → 报成功（带 `report_id:"S-1"`）；再分别重发 `F-1` / `S-1`，均 `duplicate=true`
+   并各返回原结果与当时车位。挂载旧版本留下的 `/data/yard.db` 卷启动时，
+   旧 `reports` 行同样可按上述规则重发（见第 6 节 2026-12-06 实测）。
+
 主要错误码：`SESSION_NOT_FOUND / BAD_*（422 填单）/ TICKET_ALREADY_CLAIMED /
-TICKET_NOT_CLAIMED / BEFORE_PHASE_COMPLETE / MOVE_NOT_CONFIRMED /
+TICKET_NOT_CLAIMED / TICKET_REPORT_CONFLICT / REPORT_ID_CONFLICT / REPORT_IN_PROGRESS /
+SESSION_BUSY / BEFORE_PHASE_COMPLETE / MOVE_NOT_CONFIRMED /
 GATE_SEAL_NOT_EMPTY / GATE_OPEN_TICKETS / GATE_POST_SEAL_INFEASIBLE /
 SESSION_SEALED / HANDOVER_ALREADY_SEALED / SESSION_UNSOLVABLE`。
 
@@ -200,22 +228,87 @@ SESSION_SEALED / HANDOVER_ALREADY_SEALED / SESSION_UNSOLVABLE`。
   SQLAlchemy 2.1.10 / Pydantic 2.14.4 / pytest 9.2.0 / httpx 0.29.0
   （`requirements.txt` 用兼容下限，Docker 镜像基于 `python:3.11-slim`）。
 
+### 6.1 2026-12-06 回报并发/幂等修复与复测（本次改动）
+
+**修复的缺陷（修复前用 `/tmp/yard-fix/repro_bugs.py` 可稳定复现）**：
+
+1. **成败相撞导致状态回退**：同一 `claimed` 单的 success/failure 两笔并发回报各自
+   读到旧状态、各自插入 `reports` 并提交；后提交者覆盖单据状态。5 轮加宽窗口复现中
+   2 轮出现「车已记入 T2（`T2=["C01"]`、牵数=1）但单据被失败笔改回 `failed`」，
+   且每轮都多写一条失败流水与审计事件。
+2. **回报号串号**：`report_id` 幂等查询不看单据归属，已占用号填到别单时返回 200
+   `duplicate=true` 且 `ticket` 指向原单，别单被静默跳过。
+3. **移车后重发车位错位**：同号重发时 `yard_after` 取的是**当前**车位，
+   后续又办两步后重发首单，返回 `T2=["C03","C01"]` 而非首笔办理后的 `T2=["C01"]`。
+
+**修复内容**（只改应用层，**不改数据库表结构**，旧卷可直接挂载）：
+
+- `app/services.py`：新增每会话串行闸 `_session_gate`（`threading.Lock` 注册表），
+  `claim_next / report_ticket / handover / replan` 全部在闸内「`rollback` 丢旧快照 →
+  锁内重读 → 判定 → 单事务提交」；回报用非阻塞试入识别相撞，等结论后按状态裁决，
+  闸忙超时给 `REPORT_IN_PROGRESS`（题目允许的「稍后重发」）。
+- 回报裁决新顺序：① `report_id` 全局查原流水——同单同号回 `duplicate=true` +
+  `_report_yard_after()` 从 `detail_json.yard_after/yard_unchanged` 取**当时快照**；
+  异单 → `409 REPORT_ID_CONFLICT`（`detail.occupied_by`）。② 已 `succeeded` →
+  回权威成功流水的重复视图（保留无号重复幂等契约）。③ 非 `claimed` 且为相撞等待者 →
+  `409 TICKET_REPORT_CONFLICT` 零写入退回；普通陈旧回报仍为原 `TICKET_NOT_CLAIMED`。
+  ④ `claimed` 才创建流水并办理；`IntegrityError` 唯一索引兜底回滚后按原流水裁决。
+- `app/db.py`：SQLite 连接加 `PRAGMA busy_timeout=10000` 与 `foreign_keys=ON`。
+- `app/schemas.py` / `app/routers/tickets.py` / `app/main.py`：`ReportView` 增加
+  `created_at`；`/docs` 与接口说明写清新裁决/冲突/快照语义。
+- 新增 `tests/test_report_race_fix.py`（13 用例）与 `scripts/verify_report_fix.py`
+  （在线 27 项检查）。
+
+**复测结果（本沙箱，Python 3.11.2 + 上述依赖版本）**：
+
+- `python3 -m pytest tests/ -q` → **29 passed**（原 16 用例零改动通过 + 新 13 用例；
+  新文件单独连跑 5 次均 13 passed，6 轮加宽窗口的成败相撞参数化用例无 flaky）。
+- `python3 scripts/verify_planner.py` → `ALL CHECKS PASSED`。
+- 用 **Dockerfile 中完全相同的启动命令**
+  `DB_PATH=/tmp/yard-live/yard.db python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000`
+  起真实服务：
+  - `scripts/walkthrough.py` → `WALKTHROUGH PASSED ✅`，SQLite 六表行数仍为
+    `sessions=2 / plan_revisions=2 / yard_state=2 / tickets=13 / reports=9 / audit_events=21`；
+  - `scripts/verify_report_fix.py` → **27 项检查全部 PASS**：8 轮真实 HTTP 并发
+    成败相撞每轮恰好一笔 200、一笔 `409 TICKET_REPORT_CONFLICT`，最终车位/单据/牵数
+    自洽，直连 SQLite 核对竞争单 `reports` 恰 1 行；串号 6 项检查全过；
+    移车两步后同号重发返回历史快照 `T2=["C01"]`；失败→重领→新成功→旧号重发全过。
+  - 两个服务日志中无 `database is locked` / Traceback / 5xx（8000 端口状态码
+    73×200、12×201、15×409 均为预期业务冲突）。
+- **旧 SQLite 卷实测**：用 `git archive HEAD` 取出的**修复前基线代码**生成旧库
+  `/tmp/yard-fix/old-volume/yard.db`（旧代码写入 3 条成功回报，首条带
+  `OLDVOL-LIVE-1` 与 `yard_after` 快照，第 4 单 `claimed`）；再用修复后代码在
+  8001 端口挂该卷启动：重发 `OLDVOL-LIVE-1` → `duplicate=true`、返回旧流水行
+  `00fdb7d6…` 与当时快照 `T2=["C01"]`（当前现场已是 `T2=["C03","C01"]`）；
+  把该号填到旧卷第 4 单 → `409 REPORT_ID_CONFLICT`；复测后旧卷仍为 3 条 reports、
+  第 4 单仍 `claimed`；`/docs`、`/` 均 200。
+- `docker-compose.yml` 经 PyYAML 解析通过（服务/端口/卷/healthcheck 结构正确）。
+
 ---
 
 ## 7. 待补事项 / 已知边界
 
-1. **本沙箱没有容器运行时**（无 `docker`/`podman`/daemon，且为非 root），
-   因此 `docker compose up --build` 未在本机实际构建运行；Dockerfile 与 compose
-   已做 YAML/路径/启动命令核对，应用本身已用同一 Python 版本以 uvicorn 实测通过。
-   在带 Docker 的环境中按第 4 节 A 方式启动即可。
-2. 求解器为规模受限的精确 BFS/Dijkstra（车 ≤7、容量现实取值 0–4 时毫秒~百毫秒级；
+1. **本沙箱没有容器运行时**（无 `docker`/`docker compose`/`podman` CLI，也无
+   `/var/run/docker.sock` 与 daemon，且当前用户非 root），因此 `docker compose up --build`
+   未在本机实际构建运行；`docker-compose.yml` 已做 YAML 解析与路径/端口/healthcheck 核对，
+   `Dockerfile` 的启动命令与本次实测的 uvicorn 命令逐字一致，应用已用同一 Python 3.11
+   与同一组依赖版本以 uvicorn 真实起服完成全部在线复测（含挂载基线代码生成的旧 SQLite 卷）。
+   在带 Docker 的环境中按第 4 节 A 方式启动后，应能直接在 http://localhost:8000/docs
+   走第 5.1 节四个场景；首次启动会在命名卷 `yard-data` 中创建 `/data/yard.db`。
+2. 回报串行闸是**进程内**锁：Compose 默认单容器单 uvicorn 进程（Dockerfile CMD 未加
+   `--workers`），覆盖题目指定的部署形态与全部自测；`report_id` 唯一索引同时是跨进程
+   同号的库级兜底。若以后用多 worker / 多副本水平扩容，相反结果、不同回报号的竞争还需
+   把裁决下沉为 SQLite `BEGIN IMMEDIATE` 行级 fencing 或换 PostgreSQL（`DATABASE_URL`
+   已预留）并加分布式锁。
+3. 求解器为规模受限的精确 BFS/Dijkstra（车 ≤7、容量现实取值 0–4 时毫秒~百毫秒级；
    极端大容量随机配置最坏约 2 s，并有状态上限保护）。若以后放宽车数/容量，
    可换 A* / 迭代加深或加剪枝。
-3. 演练台按题意把「交检修」设为终态：封后 5 步续作只作为方案留档与
+4. 演练台按题意把「交检修」设为终态：封后 5 步续作只作为方案留档与
    `handover` 响应中的 `post_seal_plan` 返回，不提供封道后的执行接口
    （题目明确「此后禁止取放」）。若需要「封道后继续在系统里执行余车」的模式，
    可加一个独立的「检修后复盘」会话类型。
-4. 目前为单机单用户演练，无鉴权与多租户；SQLite 适合演示与小规模训练，
+5. 目前为单机单用户演练，无鉴权与多租户；SQLite 适合演示与小规模训练，
    生产化可换 PostgreSQL（`DATABASE_URL` 已预留）并加账号/权限。
-5. 演示页为无构建原生 JS，覆盖主要操作；未做浏览器端自动化截图回归
-   （已做 JS 语法检查与接口级全流程测试）。
+6. 演示页为无构建原生 JS，覆盖主要操作（本次回报新语义的冲突/重复提示会走页面
+   统一错误日志与横幅，但未为回报号重发/串号新增专门输入框）；未做浏览器端
+   自动化截图回归（已做 JS 语法检查与接口级全流程/并发测试）。

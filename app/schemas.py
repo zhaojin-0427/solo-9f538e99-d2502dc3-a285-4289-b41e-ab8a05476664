@@ -57,7 +57,11 @@ class ReportRequest(BaseModel):
         ..., description="success=确认移成（系统校验通过后才更新车位）；failure=未移成（车位不变，可从原位重领续排）"
     )
     report_id: Optional[str] = Field(
-        None, max_length=64, description="客户端幂等号；同一 report_id 重报只记一次、不重复更新车位"
+        None, max_length=64,
+        description=(
+            "客户端回报号（全局唯一幂等号）。同一回报号重发**本单原结果**标 duplicate=true，"
+            "返回原流水与那次办理后的车位；同一回报号填到**别的单**返回 409 REPORT_ID_CONFLICT。"
+        ),
     )
     note: Optional[str] = Field(None, max_length=500, description="回报备注（如失败原因）")
 
@@ -90,6 +94,7 @@ class ReportView(BaseModel):
     applied: bool
     duplicate: bool = False
     note: Optional[str] = None
+    created_at: Optional[str] = None
     yard_after: Optional[dict[str, Any]] = None
     ticket: TicketView
 
