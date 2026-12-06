@@ -1,0 +1,21 @@
+services:
+  yard-drill:
+    build: .
+    container_name: yard-shunting-drill
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 现场与单据库；/data 由命名卷持久化
+      DB_PATH: /data/yard.db
+    volumes:
+      - yard-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 8s
+
+volumes:
+  yard-data:

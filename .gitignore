@@ -1,0 +1,19 @@
+# 运行数据（SQLite）
+/data/
+data/*
+!data/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+
+# 编辑器/系统
+.DS_Store
+.idea/
+.vscode/

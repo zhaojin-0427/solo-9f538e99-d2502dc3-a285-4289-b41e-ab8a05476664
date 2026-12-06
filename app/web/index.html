@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>货场调车演练台 · FastAPI</title>
+<style>
+  :root{
+    --bg:#0f172a; --panel:#1e293b; --panel2:#273449; --line:#334155;
+    --txt:#e2e8f0; --muted:#94a3b8; --amber:#f59e0b; --amber2:#fbbf24;
+    --green:#22c55e; --red:#ef4444; --blue:#38bdf8; --violet:#a78bfa;
+    --seal:#dc2626;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;
+    background:linear-gradient(160deg,#0b1220,#111c33 60%,#0f172a);color:var(--txt);font-size:14px}
+  a{color:var(--blue);text-decoration:none}
+  header{padding:14px 22px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+    background:rgba(15,23,42,.85);position:sticky;top:0;z-index:20;backdrop-filter:blur(6px)}
+  header h1{font-size:18px;margin:0;letter-spacing:1px}
+  header .sub{color:var(--muted);font-size:12px}
+  header .spacer{flex:1}
+  .btn{border:1px solid var(--line);background:var(--panel2);color:var(--txt);padding:8px 14px;border-radius:8px;
+    cursor:pointer;font-size:13px;transition:.15s;white-space:nowrap}
+  .btn:hover{border-color:var(--amber);color:var(--amber2)}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .btn.primary{background:linear-gradient(135deg,#d97706,#f59e0b);border-color:#b45309;color:#1b1205;font-weight:700}
+  .btn.primary:hover{filter:brightness(1.1);color:#1b1205}
+  .btn.green{background:#14532d;border-color:#166534;color:#bbf7d0}
+  .btn.green:hover{border-color:var(--green);color:#dcfce7}
+  .btn.red{background:#7f1d1d;border-color:#991b1b;color:#fecaca}
+  .btn.red:hover{border-color:var(--red);color:#fee2e2}
+  .btn.blue{background:#0c4a6e;border-color:#0369a1;color:#bae6fd}
+  .btn.blue:hover{border-color:var(--blue)}
+  .wrap{display:grid;grid-template-columns:380px 1fr;gap:16px;padding:16px 22px;align-items:start}
+  @media(max-width:1100px){.wrap{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:16px;
+    box-shadow:0 10px 30px rgba(0,0,0,.25)}
+  .card h2{font-size:15px;margin:0 0 12px;display:flex;align-items:center;gap:8px}
+  .card h2::before{content:"";width:4px;height:16px;background:var(--amber);border-radius:2px}
+  label.fld{display:block;margin-bottom:10px;color:var(--muted);font-size:12px}
+  label.fld b{color:var(--txt);font-weight:600}
+  input,select,textarea{width:100%;margin-top:4px;background:#0b1424;border:1px solid var(--line);color:var(--txt);
+    border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit}
+  input:focus,select:focus,textarea:focus{outline:none;border-color:var(--amber)}
+  textarea{resize:vertical;min-height:54px}
+  .track-row{display:grid;grid-template-columns:1fr 96px;gap:8px;align-items:end;margin-bottom:8px}
+  .row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .hint{font-size:12px;color:var(--muted);line-height:1.6}
+  .bad{color:#fca5a5;background:#450a0a;border:1px solid #7f1d1d;border-radius:8px;padding:8px 10px;font-size:12px;
+    margin-top:8px;white-space:pre-wrap;display:none}
+  .cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px}
+  @media(max-width:760px){.cards{grid-template-columns:repeat(2,1fr)}}
+  .metric{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px}
+  .metric .v{font-size:26px;font-weight:800;color:var(--amber2);line-height:1.1}
+  .metric .k{font-size:12px;color:var(--muted);margin-top:4px}
+  .metric.after .v{color:var(--violet)} .metric.total .v{color:var(--blue)} .metric.done .v{color:var(--green)}
+  .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:700;border:1px solid}
+  .b-planned{color:#fde68a;border-color:#b45309;background:#451a03}
+  .b-running{color:#bae6fd;border-color:#0369a1;background:#082f49}
+  .b-sealed{color:#fecaca;border-color:#991b1b;background:#450a0a}
+  .b-unsolvable{color:#fecaca;border-color:#991b1b;background:#450a0a}
+  .yard{background:repeating-linear-gradient(90deg,#111c30 0 26px,#16233c 26px 28px);border:1px solid var(--line);
+    border-radius:12px;padding:14px;overflow-x:auto}
+  .track-line{display:flex;align-items:center;gap:10px;margin-bottom:12px;min-width:640px;position:relative}
+  .track-line:last-child{margin-bottom:0}
+  .track-name{width:118px;flex:none}
+  .track-name .nm{font-weight:800;font-size:14px}
+  .track-name .cap{font-size:11px;color:var(--muted)}
+  .rail{flex:1;display:flex;align-items:center;gap:6px;min-height:46px;border-left:3px solid #64748b;
+    padding:6px 8px;background:rgba(2,6,23,.45);border-radius:0 10px 10px 0;position:relative}
+  .rail.lead-rail{border-left-color:var(--amber)}
+  .rail.unload-rail{border-left-color:var(--green)}
+  .slot{width:38px;height:34px;border:1px dashed #475569;border-radius:7px;flex:none;display:flex;align-items:center;justify-content:center}
+  .chip{width:38px;height:34px;border-radius:7px;flex:none;display:flex;align-items:center;justify-content:center;
+    font-weight:800;font-size:12px;color:#0f172a;box-shadow:0 3px 8px rgba(0,0,0,.4);animation:pop .25s ease}
+  @keyframes pop{from{transform:scale(.6);opacity:0}to{transform:scale(1);opacity:1}}
+  .chip.c0{background:linear-gradient(135deg,#fcd34d,#f59e0b)}
+  .chip.c1{background:linear-gradient(135deg,#7dd3fc,#38bdf8)}
+  .chip.c2{background:linear-gradient(135deg,#86efac,#22c55e)}
+  .chip.c3{background:linear-gradient(135deg,#c4b5fd,#a78bfa)}
+  .chip.c4{background:linear-gradient(135deg,#fda4af,#fb7185)}
+  .chip.c5{background:linear-gradient(135deg,#fdba74,#fb923c)}
+  .chip.c6{background:linear-gradient(135deg,#93c5fd,#60a5fa)}
+  .chip.delivered{opacity:.95}
+  .crossing{writing-mode:vertical-rl;letter-spacing:4px;color:var(--amber2);font-size:11px;font-weight:700;flex:none;
+    border:1px dashed var(--amber);border-radius:6px;padding:6px 2px}
+  .seal-tape{position:absolute;inset:0;border-radius:10px;background:repeating-linear-gradient(45deg,rgba(220,38,38,.28) 0 10px,rgba(220,38,38,.08) 10px 20px);
+    border:2px solid var(--seal);display:flex;align-items:center;justify-content:center;pointer-events:none}
+  .seal-tape span{background:var(--seal);color:#fff;font-weight:900;padding:4px 16px;border-radius:6px;letter-spacing:6px;font-size:13px}
+  table.plan{width:100%;border-collapse:collapse;font-size:12.5px}
+  table.plan th,table.plan td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+  table.plan th{color:var(--muted);font-weight:600;position:sticky;top:64px;background:var(--panel)}
+  table.plan tr.done td{color:var(--muted)}
+  table.plan tr.active{background:rgba(245,158,11,.12)}
+  table.plan tr.checkpoint td{background:rgba(220,38,38,.10)}
+  .tag{padding:1px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap}
+  .tag.before{background:#451a03;color:#fcd34d;border:1px solid #b45309}
+  .tag.after{background:#2e1065;color:#ddd6fe;border:1px solid #6d28d9}
+  .tag.st-pending{background:#1e293b;color:#cbd5e1;border:1px solid #475569}
+  .tag.st-claimed{background:#082f49;color:#7dd3fc;border:1px solid #0369a1}
+  .tag.st-succeeded{background:#052e16;color:#86efac;border:1px solid #166534}
+  .tag.st-failed{background:#450a0a;color:#fca5a5;border:1px solid #991b1b}
+  .tag.st-superseded{background:#111827;color:#6b7280;border:1px solid #374151}
+  .log{max-height:260px;overflow-y:auto;font-size:12px;line-height:1.7;font-family:ui-monospace,Menlo,Consolas,monospace}
+  .log .line{border-bottom:1px dashed #1e293b;padding:2px 0}
+  .log .t{color:#64748b;margin-right:8px}
+  .log .ok{color:#86efac}.log .err{color:#fca5a5}.log .info{color:#bae6fd}.log .warn{color:#fcd34d}
+  .actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+  .banner{border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:12px;display:none;line-height:1.7}
+  .banner.show{display:block}
+  .banner.ok{background:#052e16;border:1px solid #166534;color:#bbf7d0}
+  .banner.err{background:#450a0a;border:1px solid #991b1b;color:#fecaca}
+  .banner.info{background:#082f49;border:1px solid #0369a1;color:#bae6fd}
+  .checkline{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12px;margin:6px 0}
+  .checkline input{width:auto;margin:0}
+  footer{color:var(--muted);font-size:12px;text-align:center;padding:18px}
+  .pill{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:1px 8px}
+  .scrolltable{max-height:520px;overflow:auto;border:1px solid var(--line);border-radius:10px}
+</style>
+</head>
+<body>
+<header>
+  <h1>🚆 货场调车演练台</h1>
+  <span class="sub">FastAPI · SQLite · 三单端股道腾道 + 按单交车</span>
+  <span class="spacer"></span>
+  <a class="btn" href="/docs" target="_blank">📘 /docs 接口文档</a>
+  <a class="btn" href="/redoc" target="_blank">📕 /redoc</a>
+  <button class="btn" id="btnRefresh">🔄 刷新现场</button>
+</header>
+
+<div class="wrap">
+  <!-- ================= 左：填单与操作 ================= -->
+  <div>
+    <div class="card">
+      <h2>① 填单（三条单端股道 + 车列 + 卸车顺序 + 待封道）</h2>
+      <label class="fld">演练名称
+        <input id="title" value="七车三股道腾 T3 交检修" />
+      </label>
+
+      <div id="trackForm"></div>
+
+      <label class="fld"><b>从道口往里排的车号</b>（≤7 节，逗号/空格分隔；第 1 个紧挨道口）
+        <textarea id="inbound">C01,C02,C03,C04,C05,C06,C07</textarea>
+      </label>
+      <label class="fld"><b>卸车顺序</b>（须为全部车号的排列，交车严格按单）
+        <textarea id="unload">C07,C05,C03,C01,C06,C04,C02</textarea>
+      </label>
+      <label class="fld">待封（交检修）股道
+        <select id="seal"></select>
+      </label>
+
+      <div class="actions">
+        <button class="btn" id="btnExample">载入内置示例</button>
+        <button class="btn primary" id="btnCreate">生成走法（建场排产）</button>
+      </div>
+      <div class="bad" id="formError"></div>
+      <p class="hint">
+        口径：每一步从道口牵一节车，挪入股道须有空位，交车按卸车单。<br/>
+        方案含<b style="color:#fcd34d">交检修前</b>与<b style="color:#ddd6fe">封道后</b>两段；
+        计数单位均为「牵一次车」。
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>② 演练执行（每次只领一单）</h2>
+      <div class="banner" id="actionBanner"></div>
+      <div class="actions">
+        <button class="btn blue" id="btnClaim">📋 领下一份单</button>
+        <button class="btn green" id="btnReportOk">✅ 回报：移成（确认更新车位）</button>
+        <button class="btn red" id="btnReportFail">↩️ 回报：移未成（原位保留）</button>
+      </div>
+      <div class="actions">
+        <button class="btn" id="btnReplan">♻️ 按当前车位重排</button>
+        <button class="btn red" id="btnHandover">🔒 申请交检修（封道）</button>
+      </div>
+      <div class="checkline">
+        <input type="checkbox" id="autoFail" checked />
+        <label for="autoFail" style="margin:0">自动演练时首单先回报一次「移未成」，演示从原位续排</label>
+      </div>
+      <div class="actions">
+        <button class="btn primary" id="btnAuto">⚡ 一键建场并自动演练到交检修</button>
+      </div>
+      <p class="hint" id="activeHint">尚未建场。</p>
+    </div>
+
+    <div class="card">
+      <h2>③ 操作 / 单据流水</h2>
+      <div class="log" id="log"></div>
+    </div>
+  </div>
+
+  <!-- ================= 右：现场与方案 ================= -->
+  <div>
+    <div class="card">
+      <h2>现场态势 <span class="pill" id="sessionPill">无会话</span></h2>
+      <div class="cards" id="metrics"></div>
+      <div class="banner" id="handoverBanner"></div>
+      <div class="yard" id="yard"></div>
+      <p class="hint" style="margin-top:10px">
+        图示方向：<b style="color:var(--amber2)">左＝道口</b>，车列/股道均按「道口端 → 里端」排列；
+        股道是单端 LIFO 栈，最左车即唯一可牵出的车。绿色为已按单送上卸车线。
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>走法与单据（共 <span id="stepCount">0</span> 步；封道检查点见红色分隔行）</h2>
+      <div class="scrolltable">
+        <table class="plan">
+          <thead><tr><th>#</th><th>阶段</th><th>动作</th><th>单据状态</th><th>尝试</th></tr></thead>
+          <tbody id="planBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<footer>货场调车演练台 · 后端 FastAPI + SQLAlchemy + SQLite · 前端原生 JS · 数据持久化于容器 /data/yard.db</footer>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const DEFAULT_TRACKS = [{name:"T1",capacity:3},{name:"T2",capacity:2},{name:"T3",capacity:2}];
+const DEMO = {
+  title:"七车三股道腾 T3 交检修",
+  tracks: DEFAULT_TRACKS,
+  inbound:["C01","C02","C03","C04","C05","C06","C07"],
+  unload_order:["C07","C05","C03","C01","C06","C04","C02"],
+  seal_track:"T3"
+};
+let S = null;          // 当前 SessionView
+let busy = false;
+
+// ---------- 工具 ----------
+function parseCarList(text){
+  return text.split(/[,，\s、;；]+/).map(s=>s.trim()).filter(Boolean);
+}
+function esc(s){ return String(s??"").replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function carColor(car){
+  let h=0; for(const ch of String(car)) h=(h*31+ch.charCodeAt(0))>>>0;
+  return "c"+(h%7);
+}
+function log(msg, kind="info"){
+  const box=$("log");
+  const line=document.createElement("div"); line.className="line";
+  const t=new Date().toLocaleTimeString("zh-CN",{hour12:false});
+  line.innerHTML=`<span class="t">${t}</span><span class="${kind}">${esc(msg)}</span>`;
+  box.prepend(line);
+}
+function banner(el, msg, kind){
+  el.className = "banner show " + (kind||"info");
+  el.textContent = msg;
+}
+function clearBanner(el){ el.className="banner"; el.textContent=""; }
+
+async function api(path, opts={}){
+  const res = await fetch(path, {
+    headers:{"Content-Type":"application/json"},
+    ...opts,
+    body: opts.body ? JSON.stringify(opts.body) : undefined
+  });
+  let data=null;
+  try{ data = await res.json(); }catch(e){ data={}; }
+  if(!res.ok){
+    const err = new Error((data && (data.message || data.detail)) || ("HTTP "+res.status));
+    err.code = data && data.code; err.status = res.status; err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+// ---------- 表单 ----------
+function renderTrackForm(tracks){
+  const box=$("trackForm"); box.innerHTML="";
+  tracks.forEach((t,i)=>{
+    const row=document.createElement("div"); row.className="track-row";
+    row.innerHTML = `
+      <label class="fld" style="margin:0">股道 ${i+1} 名称
+        <input data-tname="${i}" value="${esc(t.name)}" maxlength="16"/>
+      </label>
+      <label class="fld" style="margin:0">容量（节）
+        <input data-tcap="${i}" type="number" min="0" max="12" value="${t.capacity}"/>
+      </label>`;
+    box.appendChild(row);
+  });
+  box.querySelectorAll("input[data-tname]").forEach(inp=>inp.addEventListener("input", syncSealOptions));
+  syncSealOptions();
+}
+function syncSealOptions(){
+  const names = [...document.querySelectorAll("input[data-tname]")].map(i=>i.value.trim()).filter(Boolean);
+  const sel=$("seal"); const cur=sel.value || DEMO.seal_track;
+  sel.innerHTML = names.map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join("");
+  if(names.includes(cur)) sel.value=cur;
+}
+function fillExample(){
+  $("title").value=DEMO.title;
+  renderTrackForm(DEMO.tracks);
+  $("inbound").value=DEMO.inbound.join(",");
+  $("unload").value=DEMO.unload_order.join(",");
+  $("seal").value=DEMO.seal_track;
+  clearBanner($("formError"));
+}
+function readForm(){
+  const names=[...document.querySelectorAll("input[data-tname]")].map(i=>i.value.trim());
+  const caps=[...document.querySelectorAll("input[data-tcap]")].map(i=>parseInt(i.value,10));
+  const tracks=names.map((n,i)=>({name:n, capacity:Number.isFinite(caps[i])?caps[i]:0}));
+  return {
+    title: $("title").value.trim() || "调车演练",
+    tracks,
+    inbound: parseCarList($("inbound").value),
+    unload_order: parseCarList($("unload").value),
+    seal_track: $("seal").value
+  };
+}
+function showFormError(e){
+  const el=$("formError"); el.style.display="block";
+  el.textContent = `[${e.code||e.status||"错误"}] ${e.message}` + (e.data?.detail? "\n"+JSON.stringify(e.data.detail):"");
+}
+
+// ---------- 渲染 ----------
+function chip(car, extra=""){
+  const d=document.createElement("div");
+  d.className="chip "+carColor(car)+" "+extra; d.textContent=car; d.title=car;
+  return d;
+}
+function slot(){ const s=document.createElement("div"); s.className="slot"; return s; }
+
+function renderMetrics(){
+  const p = S.plan||{};
+  const y = S.yard||{};
+  const m = [
+    {v:p.pulls_before_maintenance??0, k:"交检修前牵车（次）", cls:""},
+    {v:p.pulls_after_seal??0, k:"封道后续交（次）", cls:"after"},
+    {v:p.pulls_total??0, k:"全程牵车（次）", cls:"total"},
+    {v:S.confirmed_pulls_before??0, k:"已确认牵车（次）", cls:"done"},
+  ];
+  $("metrics").innerHTML = m.map(x=>
+    `<div class="metric ${x.cls}"><div class="v">${x.v}</div><div class="k">${x.k}</div></div>`).join("");
+  const phaseMap={planned:["b-planned","已排产·待执行"],running:["b-running","演练进行中"],
+    sealed:["b-sealed","已交检修·封道终态"],unsolvable:["b-unsolvable","无解停发"]};
+  const [cls,txt]=phaseMap[S.phase]||["b-planned",S.phase];
+  $("sessionPill").innerHTML = `会话 ${S.id.slice(0,8)} · <span class="badge ${cls}">${txt}</span> · 待封 ${esc(S.seal_track)}`;
+  $("stepCount").textContent = (p.steps||[]).length;
+  $("activeHint").textContent = S.phase==="sealed"
+    ? "已交检修：接口与页面均禁止再取放；封后段方案已留档（见紫色标签行）。"
+    : S.phase==="unsolvable" ? "该场景无解停发，未发放单据，已保留初始车位。"
+    : `当前现场：道口 ${y.lead.length} 节 · 已交卸 ${y.delivered.length} 节。点「领下一份单」开始。`;
+}
+
+function renderYard(){
+  const y=S.yard, cfg=S.config;
+  const box=$("yard"); box.innerHTML="";
+  const sealName=S.seal_track;
+
+  // 道口 + 牵出线
+  const leadLine=document.createElement("div"); leadLine.className="track-line";
+  leadLine.innerHTML=`<div class="crossing">道口</div>
+    <div class="track-name"><div class="nm">牵出线</div><div class="cap">从道口往里：${y.lead.length} 节</div></div>`;
+  const rail=document.createElement("div"); rail.className="rail lead-rail";
+  y.lead.forEach(c=>rail.appendChild(chip(c)));
+  for(let i=y.lead.length;i<Math.max(3,y.lead.length);i++){}
+  leadLine.appendChild(rail); box.appendChild(leadLine);
+
+  // 三条股道
+  cfg.tracks.forEach(t=>{
+    const cars=y.tracks[t.name]||[];
+    const line=document.createElement("div"); line.className="track-line";
+    const isSeal = t.name===sealName;
+    line.innerHTML=`<div class="track-name"><div class="nm">${esc(t.name)}${isSeal?" 🔒":""}</div>
+      <div class="cap">容量 ${t.capacity} · 现停 ${cars.length}</div></div>`;
+    const r=document.createElement("div"); r.className="rail";
+    cars.forEach(c=>r.appendChild(chip(c)));
+    for(let i=cars.length;i<t.capacity;i++) r.appendChild(slot());
+    if(isSeal && y.sealed){
+      const tape=document.createElement("div"); tape.className="seal-tape";
+      tape.innerHTML="<span>已封道·交检修</span>"; r.appendChild(tape);
+    }
+    line.appendChild(r); box.appendChild(line);
+  });
+
+  // 卸车线
+  const ul=document.createElement("div"); ul.className="track-line";
+  ul.innerHTML=`<div class="track-name"><div class="nm">卸车线</div><div class="cap">按单已交 ${y.delivered.length}/${cfg.unload_order.length}</div></div>`;
+  const ur=document.createElement("div"); ur.className="rail unload-rail";
+  y.delivered.forEach(c=>ur.appendChild(chip(c,"delivered")));
+  ul.appendChild(ur); box.appendChild(ul);
+}
+
+function ticketStatusMap(){
+  const m={};
+  (S.tickets||[]).forEach(t=>{ m[t.seq]=(m[t.seq]||[]).concat(t); });
+  return m;
+}
+function renderPlan(){
+  const body=$("planBody"); body.innerHTML="";
+  const bySeq=ticketStatusMap();
+  const active = (S.tickets||[]).find(t=>t.status==="claimed");
+  (S.plan.steps||[]).forEach(st=>{
+    const tr=document.createElement("tr");
+    const tk=(bySeq[st.seq]||[])[0];
+    if(tk && tk.status==="succeeded") tr.className="done";
+    if(active && tk && tk.id===active.id) tr.className="active";
+    if(st.phase==="after" && st.seq===(S.plan.seal_marker_after_step||0)) tr.classList.add("checkpoint");
+    // 封道检查点分隔行：在第一个 after 步骤前插入
+    if(st.phase==="after" && st.seq===(S.plan.pulls_before_maintenance||0) && S.plan.pulls_before_maintenance>0){
+      const sep=document.createElement("tr"); sep.className="checkpoint";
+      sep.innerHTML=`<td colspan="5" style="font-weight:800;color:#fca5a5">🔒 交检修封道检查点：待封道「${esc(S.seal_track)}」此时实空；封道后仅用其余两股完成以下 ${S.plan.pulls_after_seal} 牵</td>`;
+      body.appendChild(sep);
+    }
+    const statusHtml = tk
+      ? `<span class="tag st-${tk.status}">${{pending:"待领",claimed:"已领未报",succeeded:"已移成",failed:"移未成·可重领",superseded:"已重排作废"}[tk.status]||tk.status}</span>`
+      : (st.phase==="after" ? `<span class="tag after">封道后留档</span>` : `<span class="tag st-pending">待发</span>`);
+    tr.innerHTML = `<td>${st.seq+1}</td>
+      <td><span class="tag ${st.phase}">${st.phase==="before"?"交检修前":"封道后"}</span></td>
+      <td>${esc(st.instruction)}</td>
+      <td>${statusHtml}</td>
+      <td>${tk?tk.attempts:"-"}</td>`;
+    body.appendChild(tr);
+  });
+  if(!(S.plan.steps||[]).length){
+    body.innerHTML=`<tr><td colspan="5" class="hint">${esc(S.plan.reason||"暂无方案")}</td></tr>`;
+  }
+}
+
+function renderAll(){
+  if(!S){ return; }
+  renderMetrics(); renderYard(); renderPlan();
+}
+
+async function refresh(){
+  if(!S) return;
+  S = await api(`/api/sessions/${S.id}`);
+  renderAll();
+}
+
+// ---------- 动作 ----------
+function setBusy(b){ busy=b; document.querySelectorAll(".btn").forEach(x=>x.disabled=b); }
+
+async function createAndMaybeRun(auto){
+  const payload=readForm();
+  clearBanner($("formError"));
+  try{
+    setBusy(true);
+    log(`建场：${payload.tracks.map(t=>t.name+"/"+t.capacity).join("、")}；车列 ${payload.inbound.join("-")}；待封 ${payload.seal_track}`,"info");
+    S = await api("/api/sessions",{method:"POST",body:payload});
+    renderAll();
+    if(!S.plan.solvable){
+      log("无解停发："+S.plan.reason,"err");
+      banner($("actionBanner"),"无解停发："+S.plan.reason+"（已保留初始车位，未发放单据）","err");
+      return;
+    }
+    log(`排产完成：交检修前 ${S.plan.pulls_before_maintenance} 牵，封后 ${S.plan.pulls_after_seal} 牵，全程 ${S.plan.pulls_total} 牵；两股道直排可行=${S.plan.two_track_direct_feasible}`,"ok");
+    banner($("actionBanner"),`方案已生成：交检修前牵 ${S.plan.pulls_before_maintenance} 次，全程牵 ${S.plan.pulls_total} 次。可手动领单演练，或点「一键自动演练」。`,"ok");
+    if(auto){ await autoDrill(); }
+  }catch(e){
+    showFormError(e); log("建场失败："+e.message,"err");
+  }finally{ setBusy(false); }
+}
+
+async function claim(){
+  if(!S){ banner($("actionBanner"),"请先建场生成方案。","err"); return null; }
+  try{
+    const r = await api(`/api/sessions/${S.id}/tickets/claim`,{method:"POST"});
+    log("领单：第 "+(r.ticket.seq+1)+" 单 — "+r.ticket.step.instruction,"info");
+    await refresh();
+    return r.ticket;
+  }catch(e){
+    log("领单被拒：["+(e.code||"")+"] "+e.message,"warn");
+    banner($("actionBanner"), e.message+(e.data?.detail?.ticket?("（当前已领：第 "+(e.data.detail.ticket.seq+1)+" 单）"):""),"err");
+    await refresh();
+    return null;
+  }
+}
+
+async function report(result, note){
+  const active = (S?.tickets||[]).find(t=>t.status==="claimed");
+  if(!active){ banner($("actionBanner"),"当前没有已领未报的单，请先「领下一份单」。","err"); return; }
+  try{
+    const body={result};
+    if(note) body.note=note;
+    if(result==="success") body.report_id = "ui-"+active.id+"-"+Date.now();
+    const r = await api(`/api/tickets/${active.id}/report`,{method:"POST",body});
+    if(r.duplicate){ log(`回报重报幂等：第 ${active.seq+1} 单不重复记次`,"warn"); }
+    else if(result==="success"){ log(`✅ 第 ${active.seq+1} 单移成已确认，车位更新（累计确认 ${S.confirmed_pulls_before+1} 牵）`,"ok"); }
+    else { log(`↩️ 第 ${active.seq+1} 单移未成，车位保持原位，可重新领单续排`,"warn"); }
+    await refresh();
+    return r;
+  }catch(e){
+    log("回报失败：["+(e.code||"")+"] "+e.message,"err");
+    banner($("actionBanner"),"回报未被接受："+e.message,"err");
+    await refresh();
+  }
+}
+
+async function handover(){
+  if(!S){ return; }
+  try{
+    const r = await api(`/api/sessions/${S.id}/handover`,{method:"POST"});
+    const g=r.handover.gates;
+    log(`🔒 交检修成功：${r.handover.seal_track} 已封道；三闸 ${Object.values(g).map(x=>x.pass?"✓":"✗").join(" ")}；封后续作 ${r.post_seal_plan.pulls_after_seal} 牵`,"ok");
+    banner($("handoverBanner"),
+      `✅ 已交检修并封道「${r.handover.seal_track}」。闸门：待封道实空 ✓、无未回报单 ✓、封后仍能交齐 ✓（续作 ${r.post_seal_plan.pulls_after_seal} 牵）。此后禁止取放。`,
+      "ok");
+    banner($("actionBanner"),"交检修完成，演练台已进入封道终态；封后 5 步续作见方案表紫色行。","ok");
+    await refresh();
+  }catch(e){
+    log("交检修被拦截：["+(e.code||"")+"] "+e.message,"err");
+    banner($("handoverBanner"),"交检修未通过："+e.message,"err");
+    await refresh();
+  }
+}
+
+async function replan(){
+  if(!S){ return; }
+  try{
+    S = await api(`/api/sessions/${S.id}/replan`,{method:"POST"});
+    renderAll();
+    log(`♻️ 已按当前车位重排（修订 ${S.plan.revision_no}）：前 ${S.plan.pulls_before_maintenance} / 总 ${S.plan.pulls_total}`,"info");
+    banner($("actionBanner"),"已按当前已确认车位重新排产，旧未结单据作废，新单据已发放。","info");
+  }catch(e){ log("重排失败："+e.message,"err"); banner($("actionBanner"),e.message,"err"); }
+}
+
+async function autoDrill(){
+  if(!S?.plan?.solvable) return;
+  const wantFail = $("autoFail").checked;
+  try{
+    // 首单：先演示一次失败
+    if(wantFail){
+      const t0 = await claim();
+      if(t0){ await new Promise(r=>setTimeout(r,250)); await report("failure","自动演示：模拟移车未成功"); await new Promise(r=>setTimeout(r,250)); }
+    }
+    let guard=0;
+    while(guard<30){
+      guard++;
+      const t = await claim();
+      if(!t){ break; }  // 无单可领（通常是交检修前段已全部完成，claim 已给出提示）
+      await new Promise(r=>setTimeout(r,220));
+      await report("success");
+      await new Promise(r=>setTimeout(r,220));
+    }
+    await handover();
+  }catch(e){
+    log("自动演练中断："+e.message,"err");
+  }
+}
+
+// ---------- 事件绑定 ----------
+$("btnExample").addEventListener("click", fillExample);
+$("btnCreate").addEventListener("click", ()=>createAndMaybeRun(false));
+$("btnAuto").addEventListener("click", async ()=>{
+  if(busy) return;
+  // 若当前会话与表单不一致或无会话，直接按表单新建并自动演练
+  await createAndMaybeRun(true);
+});
+$("btnClaim").addEventListener("click", async ()=>{ if(!busy){ setBusy(true); try{ await claim(); }finally{ setBusy(false); } } });
+$("btnReportOk").addEventListener("click", async ()=>{ if(!busy){ setBusy(true); try{ await report("success"); }finally{ setBusy(false); } } });
+$("btnReportFail").addEventListener("click", async ()=>{ if(!busy){ setBusy(true); try{ await report("failure","人工回报移未成"); }finally{ setBusy(false); } } });
+$("btnHandover").addEventListener("click", async ()=>{ if(!busy){ setBusy(true); try{ await handover(); }finally{ setBusy(false); } } });
+$("btnReplan").addEventListener("click", async ()=>{ if(!busy){ setBusy(true); try{ await replan(); }finally{ setBusy(false); } } });
+$("btnRefresh").addEventListener("click", async ()=>{ try{ await refresh(); log("已刷新现场","info"); }catch(e){ log("刷新失败："+e.message,"err"); } });
+
+fillExample();
+log("页面就绪：可直接点「一键建场并自动演练到交检修」，或在 /docs 用接口逐步操作。","ok");
+// 启动时若后端已有会话（如 /api/demo/seed 或之前演示），列出最近一个
+(async function init(){
+  try{
+    const list = await api("/api/sessions");
+    if(list.length){
+      S = await api(`/api/sessions/${list[0].id}`);
+      renderAll();
+      log(`发现最近会话 ${S.id.slice(0,8)}（${S.phase}），已载入现场。`,"info");
+      if(S.phase==="sealed") banner($("handoverBanner"),`该会话已交检修封道（${S.seal_track}），可在 /docs 或新建会话继续演练。`,"info");
+    }
+  }catch(e){ /* 后端未启动时静默，用户可见 /docs 不可用 */ }
+})();
+</script>
+</body>
+</html>
